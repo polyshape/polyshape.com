@@ -55,21 +55,60 @@ jobs:
     steps:
       - name: Trigger Vercel deployment
         id: vercel_deploy
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
         run: |
-          response=$(curl -s -X POST "https://api.vercel.com/v13/deployments?teamId=${{ secrets.VERCEL_TEAM_ID }}" \
-            -H "Authorization: Bearer ${{ secrets.VERCEL_TOKEN }}" \
+          response_file=$(mktemp)
+          http_status=$(curl --silent --show-error \
+            --output "$response_file" \
+            --write-out "%{http_code}" \
+            -X POST "https://api.vercel.com/v13/deployments?teamId=$VERCEL_TEAM_ID" \
+            -H "Authorization: Bearer $VERCEL_TOKEN" \
             -H "Content-Type: application/json" \
             -d '{"name":"polyshape.com","gitSource":{"type":"github","repoId":"1048603374","ref":"main"},"target":"production","build":{"env":{"CI_DEPLOY":"true"}}}')
 
-          echo "id=$(echo $response | jq -r .id)" >> $GITHUB_OUTPUT
+          if [[ "$http_status" -lt 200 || "$http_status" -ge 300 ]]; then
+            echo "::error::Vercel rejected the deployment request (HTTP $http_status)."
+            jq '.' "$response_file" || cat "$response_file"
+            exit 1
+          fi
+
+          deploy_id=$(jq -er '.id' "$response_file") || {
+            echo "::error::Vercel returned a successful status but no deployment ID."
+            jq '.' "$response_file"
+            exit 1
+          }
+
+          echo "Deployment $deploy_id created."
+          echo "id=$deploy_id" >> "$GITHUB_OUTPUT"
       - name: Wait for deployment to complete
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
         run: |
           DEPLOY_ID="${{ steps.vercel_deploy.outputs.id }}"
           echo "Waiting for deployment $DEPLOY_ID"
 
           for i in {1..30}; do
-            status=$(curl -s -H "Authorization: Bearer ${{ secrets.VERCEL_TOKEN }}" \
-              "https://api.vercel.com/v13/deployments/$DEPLOY_ID?teamId=${{ secrets.VERCEL_TEAM_ID }}" | jq -r .readyState)
+            response_file=$(mktemp)
+            http_status=$(curl --silent --show-error \
+              --output "$response_file" \
+              --write-out "%{http_code}" \
+              -H "Authorization: Bearer $VERCEL_TOKEN" \
+              "https://api.vercel.com/v13/deployments/$DEPLOY_ID?teamId=$VERCEL_TEAM_ID")
+
+            if [[ "$http_status" -lt 200 || "$http_status" -ge 300 ]]; then
+              echo "::error::Vercel returned HTTP $http_status while checking the deployment."
+              jq '.' "$response_file" || cat "$response_file"
+              exit 1
+            fi
+
+            status=$(jq -er '.readyState' "$response_file") || {
+              echo "::error::Vercel response did not contain a deployment state."
+              jq '.' "$response_file"
+              exit 1
+            }
 
             echo "Status: $status"
 
@@ -78,6 +117,7 @@ jobs:
               exit 0
             elif [ "$status" = "ERROR" ] || [ "$status" = "CANCELED" ]; then
               echo "Deployment failed"
+              jq '.' "$response_file"
               exit 1
             fi
 
